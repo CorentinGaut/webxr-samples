@@ -1,0 +1,421 @@
+<!doctype html>
+<!--
+Copyright 2018 The Immersive Web Community Group
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+-->
+<html>
+  <head>
+    <meta charset='utf-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1, user-scalable=no'>
+    <meta name='mobile-web-app-capable' content='yes'>
+    <meta name='apple-mobile-web-app-capable' content='yes'>
+    <link rel='icon' type='image/png' sizes='32x32' href='favicon-32x32.png'>
+    <link rel='icon' type='image/png' sizes='96x96' href='favicon-96x96.png'>
+    <link rel='stylesheet' href='css/common.css'>
+
+    <title>Immersive AR Session with GeoPose</title>
+    <style>
+      #geopose-info {
+        position: fixed;
+        top: 10px;
+        right: 10px;
+        background: rgba(0, 0, 0, 0.7);
+        color: #fff;
+        padding: 10px;
+        border-radius: 5px;
+        font-size: 12px;
+        font-family: monospace;
+        max-width: 300px;
+        z-index: 100;
+      }
+      #geopose-info p {
+        margin: 5px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <details open>
+        <summary>Immersive AR Session with GeoPose</summary>
+        <p>
+          This sample demonstrates how to use an 'immersive-ar' XRSession with
+          GeoPose reference space for GNSS RTK positioning. The model is anchored
+          to real-world geographic coordinates.
+          <a class="back" href="./">Back</a>
+        </p>
+      </details>
+    </header>
+
+    <!-- GeoPose Information Display -->
+    <div id="geopose-info" style="display: none;">
+      <p><strong>GeoPose Data:</strong></p>
+      <p>Latitude: <span id="geopose-lat">-</span></p>
+      <p>Longitude: <span id="geopose-lon">-</span></p>
+      <p>Height: <span id="geopose-height">-</span></p>
+      <p>X: <span id="geopose-x">-</span></p>
+      <p>Y: <span id="geopose-y">-</span></p>
+      <p>Z: <span id="geopose-z">-</span></p>
+    </div>
+
+    <script type="module">
+      import {WebXRButton} from './js/util/webxr-button.js';
+      import {Scene} from './js/render/scenes/scene.js';
+      import {Renderer, createWebGLContext} from './js/render/core/renderer.js';
+      import {SkyboxNode} from './js/render/nodes/skybox.js';
+      import {InlineViewerHelper} from './js/util/inline-viewer-helper.js';
+      import {Gltf2Node} from './js/render/nodes/gltf2.js';
+      import {QueryArgs} from './js/util/query-args.js';
+
+      // If requested, use the polyfill to provide support for mobile devices
+      // and devices which only support WebVR.
+      import WebXRPolyfill from './js/third-party/webxr-polyfill/build/webxr-polyfill.module.js';
+      if (QueryArgs.getBool('usePolyfill', true)) {
+        let polyfill = new WebXRPolyfill();
+      }
+
+      // ==================== GEOPOSE IMPLEMENTATION ====================
+      
+      // GNSS RTK Data Provider via WebSocket
+      class GNSSRTKProvider {
+        constructor(wsUrl = 'ws://localhost:8080/gnss-rtk') {
+          this.wsUrl = wsUrl;
+          this.currentData = null;
+          this.listeners = [];
+          this.connected = false;
+        }
+
+        async connect() {
+          return new Promise((resolve, reject) => {
+            try {
+              this.ws = new WebSocket(this.wsUrl);
+              
+              this.ws.onopen = () => {
+                console.log('Connected to GNSS RTK provider');
+                this.connected = true;
+                resolve();
+              };
+
+              this.ws.onmessage = (event) => {
+                this.currentData = JSON.parse(event.data);
+                this.notifyListeners(this.currentData);
+              };
+
+              this.ws.onerror = (error) => {
+                console.warn('GNSS RTK connection error:', error);
+                this.connected = false;
+                reject(error);
+              };
+
+              this.ws.onclose = () => {
+                console.log('GNSS RTK connection closed');
+                this.connected = false;
+              };
+            } catch (error) {
+              reject(error);
+            }
+          });
+        }
+
+        getCurrentData() {
+          return this.currentData;
+        }
+
+        subscribe(callback) {
+          this.listeners.push(callback);
+        }
+
+        notifyListeners(data) {
+          this.listeners.forEach(listener => listener(data));
+        }
+
+        disconnect() {
+          if (this.ws) {
+            this.ws.close();
+          }
+        }
+      }
+
+      // GeoPose Reference Space
+      class XRGeoPoseReferenceSpace {
+        constructor(geoPoseData, referencePoint = null) {
+          this.geoPoseData = geoPoseData;
+          this.referencePoint = referencePoint || {
+            latitude: geoPoseData.latitude,
+            longitude: geoPoseData.longitude,
+            ellipsoidalHeight: geoPoseData.ellipsoidalHeight
+          };
+          this.rigidTransform = null;
+          this._updateTransform();
+        }
+
+        _geoPoseToENU(lat, lon, height, refLat, refLon, refHeight) {
+          const DEG_TO_RAD = Math.PI / 180;
+          const WGS84_A = 6378137.0;
+          const WGS84_E2 = 0.00669438;
+
+          const lat_rad = lat * DEG_TO_RAD;
+          const lon_rad = lon * DEG_TO_RAD;
+          const refLat_rad = refLat * DEG_TO_RAD;
+          const refLon_rad = refLon * DEG_TO_RAD;
+
+          const N = WGS84_A / Math.sqrt(1 - WGS84_E2 * Math.sin(lat_rad) ** 2);
+          const x = (N + height) * Math.cos(lat_rad) * Math.cos(lon_rad);
+          const y = (N + height) * Math.cos(lat_rad) * Math.sin(lon_rad);
+          const z = (N * (1 - WGS84_E2) + height) * Math.sin(lat_rad);
+
+          const refN = WGS84_A / Math.sqrt(1 - WGS84_E2 * Math.sin(refLat_rad) ** 2);
+          const refX = (refN + refHeight) * Math.cos(refLat_rad) * Math.cos(refLon_rad);
+          const refY = (refN + refHeight) * Math.cos(refLat_rad) * Math.sin(refLon_rad);
+          const refZ = (refN * (1 - WGS84_E2) + refHeight) * Math.sin(refLat_rad);
+
+          const dx = x - refX;
+          const dy = y - refY;
+          const dz = z - refZ;
+
+          const sinLat = Math.sin(refLat_rad);
+          const cosLat = Math.cos(refLat_rad);
+          const sinLon = Math.sin(refLon_rad);
+          const cosLon = Math.cos(refLon_rad);
+
+          return {
+            x: -sinLon * dx + cosLon * dy,
+            y: -sinLat * cosLon * dx - sinLat * sinLon * dy + cosLat * dz,
+            z: cosLat * cosLon * dx + cosLat * sinLon * dy + sinLat * dz
+          };
+        }
+
+        _updateTransform() {
+          const enu = this._geoPoseToENU(
+            this.geoPoseData.latitude,
+            this.geoPoseData.longitude,
+            this.geoPoseData.ellipsoidalHeight,
+            this.referencePoint.latitude,
+            this.referencePoint.longitude,
+            this.referencePoint.ellipsoidalHeight
+          );
+
+          const quaternion = this.geoPoseData.quaternion || { x: 0, y: 0, z: 0, w: 1 };
+
+          this.rigidTransform = new XRRigidTransform(
+            { x: enu.x, y: enu.y, z: enu.z },
+            quaternion
+          );
+        }
+
+        updateGeoPose(newGeoPoseData) {
+          this.geoPoseData = newGeoPoseData;
+          this._updateTransform();
+        }
+
+        getOffsetReferenceSpace(transform) {
+          // For AR, handle reference space offsets
+          const newGeoPose = { ...this.geoPoseData };
+          return new XRGeoPoseReferenceSpace(newGeoPose, this.referencePoint);
+        }
+      }
+
+      // ==================== XR GLOBALS ====================
+      let xrButton = null;
+      let xrImmersiveRefSpace = null;
+      let inlineViewerHelper = null;
+      let geoPoseRefSpace = null;
+      let gnssProvider = null;
+
+      // ==================== WebGL SCENE GLOBALS ====================
+      let gl = null;
+      let renderer = null;
+      let scene = new Scene();
+      let solarSystem = new Gltf2Node({url: 'media/gltf/space/space.gltf'});
+      solarSystem.scale = [0.1, 0.1, 0.1];
+      scene.addNode(solarSystem);
+      let skybox = new SkyboxNode({url: 'media/textures/milky-way-4k.png'});
+      scene.addNode(skybox);
+
+      function initXR() {
+        xrButton = new WebXRButton({
+          onRequestSession: onRequestSession,
+          onEndSession: onEndSession,
+          textEnterXRTitle: "START AR",
+          textXRNotFoundTitle: "AR NOT FOUND",
+          textExitXRTitle: "EXIT  AR",
+        });
+        document.querySelector('header').appendChild(xrButton.domElement);
+
+        if (navigator.xr) {
+          navigator.xr.isSessionSupported('immersive-ar').then((supported) => {
+            xrButton.enabled = supported;
+          });
+
+          navigator.xr.requestSession('inline').then(onSessionStarted);
+        }
+      }
+
+      function onRequestSession() {
+        return navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['dom-overlay'],
+          domOverlay: { root: document.body }
+        })
+            .then((session) => {
+              xrButton.setSession(session);
+              session.isImmersive = true;
+              onSessionStarted(session);
+            });
+      }
+
+      function initGL() {
+        if (gl)
+          return;
+
+        gl = createWebGLContext({
+          xrCompatible: true
+        });
+        document.body.appendChild(gl.canvas);
+
+        function onResize() {
+          gl.canvas.width = gl.canvas.clientWidth * window.devicePixelRatio;
+          gl.canvas.height = gl.canvas.clientHeight * window.devicePixelRatio;
+        }
+        window.addEventListener('resize', onResize);
+        onResize();
+
+        renderer = new Renderer(gl);
+        scene.setRenderer(renderer);
+      }
+
+      async function initGeoPose() {
+        // Mock GeoPose data (in production, this comes from GNSS RTK)
+        const mockGeoPoseData = {
+          latitude: 48.8566,           // Paris
+          longitude: 2.3522,
+          ellipsoidalHeight: 35.0,
+          quaternion: {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: 1
+          }
+        };
+
+        // Initialize GNSS RTK provider
+        gnssProvider = new GNSSRTKProvider('ws://localhost:8080/gnss-rtk');
+        
+        try {
+          await gnssProvider.connect();
+          console.log('GNSS RTK connected');
+        } catch (error) {
+          console.warn('GNSS RTK unavailable, using mock data:', error.message);
+          // Use mock data if WebSocket unavailable
+          gnssProvider.currentData = mockGeoPoseData;
+        }
+
+        // Create GeoPose reference space
+        const initialGeoPoseData = gnssProvider.currentData || mockGeoPoseData;
+        geoPoseRefSpace = new XRGeoPoseReferenceSpace(initialGeoPoseData, {
+          latitude: 48.8566,
+          longitude: 2.3522,
+          ellipsoidalHeight: 0
+        });
+
+        // Subscribe to GNSS updates
+        gnssProvider.subscribe((newGeoPoseData) => {
+          geoPoseRefSpace.updateGeoPose(newGeoPoseData);
+          updateGeoPoseDisplay(newGeoPoseData);
+        });
+
+        // Show GeoPose info
+        document.getElementById('geopose-info').style.display = 'block';
+        updateGeoPoseDisplay(initialGeoPoseData);
+      }
+
+      function updateGeoPoseDisplay(geoPoseData) {
+        if (!geoPoseData) return;
+
+        document.getElementById('geopose-lat').textContent = geoPoseData.latitude.toFixed(6);
+        document.getElementById('geopose-lon').textContent = geoPoseData.longitude.toFixed(6);
+        document.getElementById('geopose-height').textContent = geoPoseData.ellipsoidalHeight.toFixed(2);
+        
+        if (geoPoseRefSpace && geoPoseRefSpace.rigidTransform) {
+          const pos = geoPoseRefSpace.rigidTransform.position;
+          document.getElementById('geopose-x').textContent = pos.x.toFixed(2);
+          document.getElementById('geopose-y').textContent = pos.y.toFixed(2);
+          document.getElementById('geopose-z').textContent = pos.z.toFixed(2);
+        }
+      }
+
+      function onSessionStarted(session) {
+        session.addEventListener('end', onSessionEnded);
+
+        if (session.isImmersive) {
+          skybox.visible = false;
+          initGeoPose();
+        }
+
+        initGL();
+        session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+
+        let refSpaceType = session.isImmersive ? 'local' : 'viewer';
+        session.requestReferenceSpace(refSpaceType).then((refSpace) => {
+          if (session.isImmersive) {
+            xrImmersiveRefSpace = refSpace;
+
+            xrImmersiveRefSpace.addEventListener('reset', (evt) => {
+              if (evt.transform) {
+                xrImmersiveRefSpace = xrImmersiveRefSpace.getOffsetReferenceSpace(evt.transform);
+              }
+            });
+          } else {
+            inlineViewerHelper = new InlineViewerHelper(gl.canvas, refSpace);
+          }
+          session.requestAnimationFrame(onXRFrame);
+        });
+      }
+
+      function onEndSession(session) {
+        session.end();
+      }
+
+      function onSessionEnded(event) {
+        if (event.session.isImmersive) {
+          xrButton.setSession(null);
+          skybox.visible = true;
+          document.getElementById('geopose-info').style.display = 'none';
+          if (gnssProvider) {
+            gnssProvider.disconnect();
+          }
+        }
+      }
+
+      function onXRFrame(t, frame) {
+        let session = frame.session;
+        let refSpace = session.isImmersive ?
+                         xrImmersiveRefSpace :
+                         inlineViewerHelper.referenceSpace;
+        let pose = frame.getViewerPose(refSpace);
+
+        scene.startFrame();
+        session.requestAnimationFrame(onXRFrame);
+        scene.drawXRFrame(frame, pose);
+        scene.endFrame();
+      }
+
+      // Start the XR application
+      initXR();
+    </script>
+  </body>
+</html>

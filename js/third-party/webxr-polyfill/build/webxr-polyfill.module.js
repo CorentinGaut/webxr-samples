@@ -1016,7 +1016,8 @@ const XRReferenceSpaceTypes = [
   'local',
   'local-floor',
   'bounded-floor',
-  'unbounded'
+  'unbounded',
+  'geopose'
 ];
 function isFloor(type) {
   return type === 'bounded-floor' || type === 'local-floor';
@@ -1593,6 +1594,23 @@ class XRSession$1 extends EventTarget {
     if (type === 'viewer') {
       return this[PRIVATE$15].viewerSpace;
     }
+    if (type === 'geopose') {
+      if (!this[PRIVATE$15].device.doesSessionSupportReferenceSpace(this[PRIVATE$15].id, 'geopose')) {
+        throw new DOMException(
+          `The geopose reference space is not supported by this session.`,
+          'NotSupportedError'
+        );
+      }
+      
+      if (!options.geoPoseData) {
+        throw new TypeError('geoPoseData is required for geopose reference space');
+      }
+      
+      return new XRGeoPoseReferenceSpace(
+        options.geoPoseData,
+        options.referencePoint
+      );
+    }
     let transform = await this[PRIVATE$15].device.requestFrameOfReferenceTransform(type);
     if (type === 'bounded-floor') {
       if (!transform) {
@@ -1753,6 +1771,92 @@ class XRReferenceSpaceEvent extends Event {
   }
   get referenceSpace() { return this[PRIVATE$17].referenceSpace; }
   get transform() { return this[PRIVATE$17].transform; }
+}
+
+const PRIVATE$_GEOPOSE = Symbol('@@webxr-polyfill/GeoPoseReferenceSpace');
+
+class XRGeoPoseReferenceSpace extends XRReferenceSpace {
+  constructor(geoPoseData, referencePoint = null) {
+    super('geopose');
+    
+    this[PRIVATE$_GEOPOSE] = {
+      geoPoseData: geoPoseData,
+      referencePoint: referencePoint || {
+        latitude: geoPoseData.latitude,
+        longitude: geoPoseData.longitude,
+        ellipsoidalHeight: geoPoseData.ellipsoidalHeight
+      },
+      enuPosition: create$1(),
+    };
+    
+    this._updateFromGeoPose();
+  }
+  
+  _updateFromGeoPose() {
+    const data = this[PRIVATE$_GEOPOSE];
+    const enu = this._geoPoseToENU(
+      data.geoPoseData.latitude,
+      data.geoPoseData.longitude,
+      data.geoPoseData.ellipsoidalHeight,
+      data.referencePoint.latitude,
+      data.referencePoint.longitude,
+      data.referencePoint.ellipsoidalHeight
+    );
+    
+    const quaternion = data.geoPoseData.quaternion || { x: 0, y: 0, z: 0, w: 1 };
+    
+    this._inverseBaseMatrix = identity(new Float32Array(16));
+    fromRotationTranslation(
+      this._inverseBaseMatrix,
+      fromValues$4(quaternion.x, quaternion.y, quaternion.z, quaternion.w),
+      fromValues$1(enu.x, enu.y, enu.z)
+    );
+  }
+  
+  _geoPoseToENU(lat, lon, height, refLat, refLon, refHeight) {
+    const DEG_TO_RAD = Math.PI / 180;
+    const WGS84_A = 6378137.0;
+    const WGS84_E2 = 0.00669438;
+    
+    const lat_rad = lat * DEG_TO_RAD;
+    const lon_rad = lon * DEG_TO_RAD;
+    const refLat_rad = refLat * DEG_TO_RAD;
+    const refLon_rad = refLon * DEG_TO_RAD;
+    
+    const N = WGS84_A / Math.sqrt(1 - WGS84_E2 * Math.sin(lat_rad) ** 2);
+    const x = (N + height) * Math.cos(lat_rad) * Math.cos(lon_rad);
+    const y = (N + height) * Math.cos(lat_rad) * Math.sin(lon_rad);
+    const z = (N * (1 - WGS84_E2) + height) * Math.sin(lat_rad);
+    
+    const refN = WGS84_A / Math.sqrt(1 - WGS84_E2 * Math.sin(refLat_rad) ** 2);
+    const refX = (refN + refHeight) * Math.cos(refLat_rad) * Math.cos(refLon_rad);
+    const refY = (refN + refHeight) * Math.cos(refLat_rad) * Math.sin(refLon_rad);
+    const refZ = (refN * (1 - WGS84_E2) + refHeight) * Math.sin(refLat_rad);
+    
+    const dx = x - refX;
+    const dy = y - refY;
+    const dz = z - refZ;
+    
+    const sinLat = Math.sin(refLat_rad);
+    const cosLat = Math.cos(refLat_rad);
+    const sinLon = Math.sin(refLon_rad);
+    const cosLon = Math.cos(refLon_rad);
+    
+    return {
+      x: -sinLon * dx + cosLon * dy,
+      y: -sinLat * cosLon * dx - sinLat * sinLon * dy + cosLat * dz,
+      z: cosLat * cosLon * dx + cosLat * sinLon * dy + sinLat * dz
+    };
+  }
+  
+  updateGeoPose(newGeoPoseData) {
+    this[PRIVATE$_GEOPOSE].geoPoseData = newGeoPoseData;
+    this._updateFromGeoPose();
+  }
+  
+  getGeoPoseData() {
+    return this[PRIVATE$_GEOPOSE].geoPoseData;
+  }
 }
 
 var API = {
@@ -5609,6 +5713,7 @@ class WebVRDevice extends XRDevice {
       case 'local-floor': return true;
       case 'bounded': return false;
       case 'unbounded': return false;
+      case 'geopose': return true;
       default: return false;
     }
   }
